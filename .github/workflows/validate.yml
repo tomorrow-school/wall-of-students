@@ -1,0 +1,96 @@
+name: validate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out PR head
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Diff against base
+        id: diff
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          {
+            echo "files<<EOF"
+            git diff --name-status "$base" "$head"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Enforce single new file in messages/
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          changes=$(git diff --name-status "$base" "$head")
+          echo "Changes:"
+          echo "$changes"
+
+          added=$(echo "$changes" | awk '$1=="A"{print $2}')
+          others=$(echo "$changes" | awk '$1!="A"{print}')
+
+          if [ -n "$others" ]; then
+            echo "::error::Only additions allowed. Found modifications/deletions:"
+            echo "$others"
+            exit 1
+          fi
+
+          count=$(echo "$added" | grep -c '.' || true)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::Expected exactly 1 new file, got $count."
+            echo "$added"
+            exit 1
+          fi
+
+          path="$added"
+          if ! echo "$path" | grep -Eq '^messages/[A-Za-z0-9_-]+\.txt$'; then
+            echo "::error::Filename '$path' must match 'messages/[A-Za-z0-9_-]+\\.txt'."
+            exit 1
+          fi
+
+          size=$(wc -c < "$path" | tr -d ' ')
+          if [ "$size" -gt 1024 ]; then
+            echo "::error::File '$path' is $size bytes (max 1024)."
+            exit 1
+          fi
+
+          # Content rules: no URLs, no scripts, no control chars.
+          if grep -Eq 'https?://' "$path"; then
+            echo "::error::URLs are not allowed in message files."
+            exit 1
+          fi
+          if grep -Eqi '<script' "$path"; then
+            echo "::error::HTML/script tags are not allowed."
+            exit 1
+          fi
+          if LC_ALL=C grep -Pq '[\x00-\x08\x0E-\x1F]' "$path"; then
+            echo "::error::Control characters are not allowed."
+            exit 1
+          fi
+
+      - name: Enforce branch name shape
+        run: |
+          branch="${{ github.event.pull_request.head.ref }}"
+          if ! echo "$branch" | grep -Eq '^add-[A-Za-z0-9_-]+$'; then
+            echo "::error::Branch name '$branch' must match '^add-[A-Za-z0-9_-]+$'."
+            exit 1
+          fi
+
+      - name: Enforce PR body contains Platform username line
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if ! echo "$BODY" | grep -Eq '^Platform username: [A-Za-z0-9_-]+$'; then
+            echo "::error::PR body must contain a line matching '^Platform username: [A-Za-z0-9_-]+$'."
+            exit 1
+          fi
